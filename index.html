@@ -504,6 +504,9 @@
             min-width: 0;
             font-size: 11.5px;
             color: var(--text-dim);
+            overflow: hidden;
+            text-overflow: ellipsis;
+            white-space: nowrap;
         }
 
         .thumb .meta .idx {
@@ -512,20 +515,48 @@
             margin-right: 4px;
         }
 
-        .thumb .del {
-            background: none;
-            border: none;
-            color: var(--text-dim);
-            cursor: pointer;
-            font-size: 16px;
-            padding: 4px 8px;
-            border-radius: 5px;
-            line-height: 1;
+        .thumb-actions {
+            display: flex;
+            align-items: center;
+            gap: 2px;
+            flex-shrink: 0;
         }
 
-        .thumb .del:hover {
+        .thumb-actions button {
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            width: 26px;
+            height: 26px;
+            padding: 0;
+            border: none;
+            background: none;
+            color: var(--text-dim);
+            border-radius: 6px;
+            cursor: pointer;
+        }
+
+        .thumb-actions button svg {
+            width: 15px;
+            height: 15px;
+        }
+
+        .thumb-actions button:hover {
+            color: var(--text);
+            background: rgba(255, 255, 255, 0.08);
+        }
+
+        .thumb-actions .del:hover {
             color: var(--accent);
             background: rgba(230, 72, 79, 0.12);
+        }
+
+        /* Bigger tap targets on touch screens, where there is room for them. */
+        @media (pointer: coarse) {
+            .thumb-actions button {
+                width: 34px;
+                height: 34px;
+            }
         }
 
         .btn {
@@ -1279,6 +1310,7 @@
                 bgTransparent: false,
                 layoutMode: 'auto', // 'auto' | 'template'
                 templateId: 'single',
+                templateTouched: false, // true once a template has been manually picked; stops the auto-pick on mode switch
                 aspectRatio: { w: 1, h: 1 },
                 outputWidth: 1080,
                 // Which image sits in which template box is derived live from
@@ -1398,6 +1430,22 @@
                 return TEMPLATES.find(t => t.id === state.templateId) || TEMPLATES[0];
             }
 
+            // Picks a sensible starting template for a given image count. 1-4 images
+            // map to the matching stacked layout (consistent with the app's default
+            // vertical flow); beyond that, picks the template with the fewest panels
+            // that still fits every image, or the largest available if none can.
+            const STACK_DEFAULT_BY_COUNT = { 1: 'single', 2: '2-stack', 3: '3-stack', 4: '4-stack' };
+            function pickNearestTemplate(count) {
+                if (STACK_DEFAULT_BY_COUNT[count]) return STACK_DEFAULT_BY_COUNT[count];
+                const fits = TEMPLATES.filter(t => t.boxes.length >= count);
+                if (fits.length > 0) {
+                    fits.sort((a, b) => a.boxes.length - b.boxes.length);
+                    return fits[0].id;
+                }
+                const largest = [...TEMPLATES].sort((a, b) => b.boxes.length - a.boxes.length);
+                return largest[0].id;
+            }
+
             // Crop (pan/zoom) is stored per-image, not per-box, so it travels with the
             // image when it's swapped or moved to a different box instead of resetting.
             function getCrop(imageId) {
@@ -1491,6 +1539,7 @@
                         bgTransparent: state.bgTransparent,
                         layoutMode: state.layoutMode,
                         templateId: state.templateId,
+                        templateTouched: state.templateTouched,
                         aspectRatio: state.aspectRatio,
                         outputWidth: state.outputWidth,
                         crops: state.crops,
@@ -1544,6 +1593,7 @@
                     bgTransparent: state.bgTransparent,
                     layoutMode: state.layoutMode,
                     templateId: state.templateId,
+                    templateTouched: state.templateTouched,
                     aspectRatio: state.aspectRatio,
                     outputWidth: state.outputWidth,
                     crops: state.crops,
@@ -1589,6 +1639,7 @@
                 state.bgTransparent = snap.bgTransparent;
                 state.layoutMode = snap.layoutMode ?? state.layoutMode;
                 state.templateId = snap.templateId ?? state.templateId;
+                state.templateTouched = snap.templateTouched ?? state.templateTouched;
                 state.aspectRatio = snap.aspectRatio ?? state.aspectRatio;
                 state.outputWidth = snap.outputWidth ?? state.outputWidth;
                 state.crops = snap.crops ?? state.crops;
@@ -1748,6 +1799,10 @@
                     if (btn.classList.contains('active')) return;
                     pushUndo();
                     state.layoutMode = btn.dataset.mode;
+                    if (state.layoutMode === 'template' && !state.templateTouched && state.images.length > 0) {
+                        state.templateId = pickNearestTemplate(state.images.length);
+                        renderTemplateGrid();
+                    }
                     syncLayoutModeUI();
                     renderAll();
                 });
@@ -1795,8 +1850,13 @@
                     card.appendChild(label);
 
                     card.addEventListener('click', () => {
-                        if (state.templateId === tmpl.id) { setTemplateAccordionOpen(false); return; }
+                        if (state.templateId === tmpl.id) {
+                            if (!state.templateTouched) { state.templateTouched = true; scheduleAutosave(); }
+                            setTemplateAccordionOpen(false);
+                            return;
+                        }
                         pushUndo();
+                        state.templateTouched = true;
                         state.templateId = tmpl.id;
                         renderTemplateGrid();
                         renderAll();
@@ -2159,7 +2219,7 @@
 
             function attachThumbDrag(row) {
                 row.addEventListener('pointerdown', e => {
-                    if (e.target.closest('.del')) return;
+                    if (e.target.closest('.thumb-actions')) return;
                     if (e.pointerType === 'mouse' && e.button !== 0) return;
 
                     const pointerId = e.pointerId;
@@ -2276,6 +2336,97 @@
                 });
             }
 
+            // ---------- Per-image save / copy (Images list) ----------
+            // Both act on the original image as uploaded — not the template-cropped
+            // version shown in the preview.
+            function dataUrlToBlob(dataUrl) {
+                const comma = dataUrl.indexOf(',');
+                const header = dataUrl.slice(0, comma);
+                const body = dataUrl.slice(comma + 1);
+                const mimeMatch = header.match(/^data:([^;,]+)/);
+                const mime = mimeMatch ? mimeMatch[1] : 'image/png';
+                if (header.includes(';base64')) {
+                    const bin = atob(body);
+                    const bytes = new Uint8Array(bin.length);
+                    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+                    return new Blob([bytes], { type: mime });
+                }
+                return new Blob([decodeURIComponent(body)], { type: mime });
+            }
+
+            const MIME_EXT = {
+                'image/png': 'png', 'image/jpeg': 'jpg', 'image/jpg': 'jpg', 'image/webp': 'webp',
+                'image/gif': 'gif', 'image/bmp': 'bmp', 'image/svg+xml': 'svg', 'image/avif': 'avif',
+            };
+            function extForMime(mime) {
+                return MIME_EXT[mime] || (mime.split('/')[1] || 'png').replace(/[^a-z0-9]/gi, '') || 'png';
+            }
+
+            function saveImage(imageId) {
+                const idx = state.images.findIndex(x => x.id === imageId);
+                if (idx === -1) return;
+                const blob = dataUrlToBlob(state.images[idx].src);
+                const url = URL.createObjectURL(blob);
+                const link = document.createElement('a');
+                link.download = 'panel-stitch-image-' + (idx + 1) + '.' + extForMime(blob.type);
+                link.href = url;
+                document.body.appendChild(link);
+                link.click();
+                link.remove();
+                setTimeout(() => URL.revokeObjectURL(url), 10000);
+                showToast('Image #' + (idx + 1) + ' downloaded');
+            }
+
+            // Clipboard only reliably accepts PNG, so other formats are re-encoded via a canvas.
+            function toPngBlob(im) {
+                const blob = dataUrlToBlob(im.src);
+                if (blob.type === 'image/png') return Promise.resolve(blob);
+                return new Promise((resolve, reject) => {
+                    const img = new Image();
+                    img.onload = () => {
+                        const canvas = document.createElement('canvas');
+                        canvas.width = img.naturalWidth;
+                        canvas.height = img.naturalHeight;
+                        canvas.getContext('2d').drawImage(img, 0, 0);
+                        canvas.toBlob(b => b ? resolve(b) : reject(new Error('toBlob failed')), 'image/png');
+                    };
+                    img.onerror = reject;
+                    img.src = im.src;
+                });
+            }
+
+            function copyImage(imageId) {
+                const idx = state.images.findIndex(x => x.id === imageId);
+                if (idx === -1) return;
+                if (!navigator.clipboard || !window.ClipboardItem) {
+                    showToast('Copy not supported in this browser! Use Save instead', true);
+                    return;
+                }
+                try {
+                    // Passing the blob as a promise keeps the clipboard write inside the click gesture.
+                    navigator.clipboard.write([new ClipboardItem({ 'image/png': toPngBlob(state.images[idx]) })])
+                        .then(() => showToast('Image #' + (idx + 1) + ' copied to clipboard'))
+                        .catch(() => showToast('Copy failed! Use Save instead', true));
+                } catch (err) {
+                    showToast('Copy failed! Use Save instead', true);
+                }
+            }
+
+            const ICON_SAVE = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>';
+            const ICON_COPY = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="12" height="12" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>';
+            const ICON_REMOVE = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>';
+
+            function makeThumbButton(className, title, iconHtml, onClick) {
+                const b = document.createElement('button');
+                b.type = 'button';
+                if (className) b.className = className;
+                b.title = title;
+                b.setAttribute('aria-label', title);
+                b.innerHTML = iconHtml;
+                b.addEventListener('click', onClick);
+                return b;
+            }
+
             function renderImageList() {
                 imgListEl.innerHTML = '';
                 state.images.forEach((im, i) => {
@@ -2294,16 +2445,17 @@
                     meta.innerHTML = `<span class="idx">#${i + 1}</span>${im.naturalW}×${im.naturalH}`;
                     row.appendChild(meta);
 
-                    const del = document.createElement('button');
-                    del.className = 'del';
-                    del.innerHTML = '×';
-                    del.addEventListener('click', () => {
+                    const actions = document.createElement('div');
+                    actions.className = 'thumb-actions';
+                    actions.appendChild(makeThumbButton('save', 'Save image', ICON_SAVE, () => saveImage(im.id)));
+                    actions.appendChild(makeThumbButton('copy', 'Copy image', ICON_COPY, () => copyImage(im.id)));
+                    actions.appendChild(makeThumbButton('del', 'Remove image', ICON_REMOVE, () => {
                         pushUndo();
                         state.images = state.images.filter(x => x.id !== im.id);
                         delete state.crops[im.id];
                         renderAll();
-                    });
-                    row.appendChild(del);
+                    }));
+                    row.appendChild(actions);
 
                     imgListEl.appendChild(row);
                 });
@@ -2703,6 +2855,7 @@
                 state.bgTransparent = saved.bgTransparent ?? state.bgTransparent;
                 state.layoutMode = saved.layoutMode ?? state.layoutMode;
                 state.templateId = saved.templateId ?? state.templateId;
+                state.templateTouched = saved.templateTouched ?? state.templateTouched;
                 state.aspectRatio = saved.aspectRatio ?? state.aspectRatio;
                 state.outputWidth = saved.outputWidth ?? state.outputWidth;
                 state.crops = saved.crops ?? state.crops;
