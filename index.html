@@ -773,7 +773,6 @@
             background-size: 20px 20px;
             background-position: 0 0, 0 10px, 10px -10px, -10px 0px;
             background-color: #17161c;
-            border-radius: 10px;
             box-shadow: 0 20px 60px rgba(0, 0, 0, 0.45);
             position: relative;
             flex-shrink: 0;
@@ -903,6 +902,18 @@
 
         .toast.error svg {
             color: var(--accent);
+        }
+
+        /* In-progress state: a spinner instead of a ✓, so it can't be mistaken for "done". */
+        .toast.loading svg {
+            color: var(--text-dim);
+            animation: toast-spin .8s linear infinite;
+        }
+
+        @keyframes toast-spin {
+            to {
+                transform: rotate(360deg);
+            }
         }
 
         .restore-banner {
@@ -1566,13 +1577,20 @@
             const CHECK_ICON = '<polyline points="20 6 9 17 4 12"/>';
             const CROSS_ICON = '<line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/>';
 
-            function showToast(msg, isError) {
+            const LOADING_ICON = '<path d="M21 12a9 9 0 1 1-6.219-8.56"/>';
+
+            // type: omitted = success (✓), true or 'error' = error (✕), 'loading' = work in progress (spinner).
+            function showToast(msg, type) {
+                const kind = type === 'loading' ? 'loading' : (type ? 'error' : 'success');
                 toastMsg.textContent = msg;
-                toastIcon.innerHTML = isError ? CROSS_ICON : CHECK_ICON;
-                toast.classList.toggle('error', !!isError);
+                toastIcon.innerHTML = kind === 'loading' ? LOADING_ICON : (kind === 'error' ? CROSS_ICON : CHECK_ICON);
+                toast.classList.toggle('error', kind === 'error');
+                toast.classList.toggle('loading', kind === 'loading');
                 toast.classList.add('show');
                 clearTimeout(showToast._t);
-                showToast._t = setTimeout(() => toast.classList.remove('show'), 2200);
+                // A progress toast stays up while work runs and is replaced by the result;
+                // the long timeout is only a safety net so a stuck task can't leave it up forever.
+                showToast._t = setTimeout(() => toast.classList.remove('show'), kind === 'loading' ? 15000 : 2200);
             }
 
             // ---------- Undo / redo ----------
@@ -2601,10 +2619,9 @@
                 div.style.backgroundPosition = `${crop.offsetX * 100}% ${crop.offsetY * 100}%`;
             }
 
-            // Pan (drag), wheel-to-zoom (desktop), and double-click/double-tap zoom
-            // (mobile fallback). Moving an image between panels is handled entirely
-            // by the Images list (drag to reorder) — a plain tap on a box here does
-            // nothing, it's not a selection/swap trigger.
+            // Pan (drag), wheel-to-zoom (desktop), and pinch-to-zoom (touch). Moving an
+            // image between panels is handled entirely by the Images list (drag to
+            // reorder) — a plain tap or double-tap on a box here does nothing.
             function attachBoxInteraction(div, boxIndex) {
                 // ---- Wheel zoom (desktop) ----
                 let wheelPreSnapshot = null;
@@ -2624,18 +2641,6 @@
                         scheduleAutosave();
                     }, 500);
                 }, { passive: false });
-
-                // ---- Double-click/double-tap zoom step (quick fallback alongside pinch) ----
-                div.addEventListener('dblclick', e => {
-                    e.preventDefault();
-                    const im = getBoxImage(boxIndex);
-                    if (!im) return;
-                    const crop = getCrop(im.id);
-                    pushUndo();
-                    crop.zoom = crop.zoom >= 2.5 ? 1 : crop.zoom + 0.75;
-                    updateBoxVisual(div, boxIndex);
-                    scheduleAutosave();
-                });
 
                 // ---- Pan (1 finger / mouse drag) and pinch-to-zoom (2 fingers) ----
                 // Tracks every active pointer in a Map so a second finger touching down
@@ -2772,9 +2777,13 @@
             window.addEventListener('resize', renderStage);
 
             // ---------- Export ----------
-            function buildCanvas(callback) {
-                if (!lastLayout || state.images.length === 0) return;
-                const layout = lastLayout;
+            function buildCanvas(callback, onError) {
+                if (state.images.length === 0) return;
+                // Build the layout fresh from the current state rather than reusing the
+                // one saved at the last render. Pan and zoom update an image's crop live
+                // without re-rendering, so the saved layout still held the old crop and
+                // the export didn't match the preview until a reload.
+                const layout = state.layoutMode === 'template' ? computeTemplateLayout() : computeLayout();
                 const canvas = document.createElement('canvas');
                 canvas.width = Math.max(1, Math.round(layout.width));
                 canvas.height = Math.max(1, Math.round(layout.height));
@@ -2788,10 +2797,16 @@
                 }
 
                 let loaded = 0;
+                let failed = false;
                 const total = layout.items.length;
                 if (total === 0) { callback(canvas); return; }
                 layout.items.forEach(it => {
                     const img = new Image();
+                    img.onerror = () => {
+                        if (failed) return;
+                        failed = true;
+                        if (onError) onError();
+                    };
                     img.onload = () => {
                         const { sx, sy, sw, sh } = computeCropRect(
                             it.w, it.h, img.naturalWidth, img.naturalHeight,
@@ -2808,14 +2823,29 @@
             function triggerDownload() {
                 if (downloadBtn.disabled) return;
                 downloadBtn.disabled = true;
-                showToast('Preparing download…');
+                showToast('Preparing download…', 'loading');
                 buildCanvas(canvas => {
+                    // toBlob encodes asynchronously (toDataURL froze the page on big images)
+                    // and reports failure, instead of silently producing an empty file.
+                    canvas.toBlob(blob => {
+                        downloadBtn.disabled = false;
+                        if (!blob) { showToast('Could not create the image! Try a smaller layout', true); return; }
+                        const url = URL.createObjectURL(blob);
+                        const link = document.createElement('a');
+                        link.download = 'panel-stitch-' + Date.now() + '.png';
+                        link.href = url;
+                        document.body.appendChild(link);
+                        link.click();
+                        link.remove();
+                        setTimeout(() => URL.revokeObjectURL(url), 10000);
+                        // Browsers don't report when a download finishes writing, so this
+                        // is the earliest reliable "done": the file exists and has been
+                        // handed to the browser.
+                        showToast('Image downloaded');
+                    }, 'image/png');
+                }, () => {
                     downloadBtn.disabled = false;
-                    const link = document.createElement('a');
-                    link.download = 'panel-stitch-' + Date.now() + '.png';
-                    link.href = canvas.toDataURL('image/png');
-                    link.click();
-                    showToast('Image downloaded');
+                    showToast('Could not load an image! Try again', true);
                 });
             }
 
@@ -2826,14 +2856,19 @@
                     return;
                 }
                 copyBtn.disabled = true;
+                showToast('Copying image…', 'loading');
                 buildCanvas(canvas => {
                     canvas.toBlob(blob => {
                         copyBtn.disabled = false;
                         if (!blob) { showToast('Could not copy image', true); return; }
+                        // The ✓ appears only once the clipboard write has actually resolved.
                         navigator.clipboard.write([new ClipboardItem({ 'image/png': blob })])
                             .then(() => showToast('Image copied to clipboard'))
                             .catch(() => showToast('Copy failed! Use Download instead', true));
                     }, 'image/png');
+                }, () => {
+                    copyBtn.disabled = false;
+                    showToast('Could not load an image! Try again', true);
                 });
             }
 
