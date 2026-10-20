@@ -1249,6 +1249,15 @@
                     <input type="range" id="gapInput" min="0" max="60" value="0">
                     <span class="val" id="gapVal">0px</span>
                 </div>
+                <div id="gapModeBlock" style="display:none;">
+                    <div class="row" style="margin-bottom:6px;">
+                        <label for="gapModeSelect">Gap applies to</label>
+                    </div>
+                    <select id="gapModeSelect" class="aspect-select">
+                        <option value="frame">Whole frame</option>
+                        <option value="between">Between panels</option>
+                    </select>
+                </div>
                 <div class="row">
                     <label for="padInput">Padding</label>
                     <input type="range" id="padInput" min="0" max="80" value="0">
@@ -1322,6 +1331,7 @@
                 layoutMode: 'auto', // 'auto' | 'template'
                 templateId: 'single',
                 templateTouched: false, // true once a template has been manually picked; stops the auto-pick on mode switch
+                gapMode: 'frame', // template gap: 'frame' = inset on every side (original), 'between' = only between panels
                 aspectRatio: { w: 1, h: 1 },
                 outputWidth: 1080,
                 // Which image sits in which template box is derived live from
@@ -1551,6 +1561,7 @@
                         layoutMode: state.layoutMode,
                         templateId: state.templateId,
                         templateTouched: state.templateTouched,
+                        gapMode: state.gapMode,
                         aspectRatio: state.aspectRatio,
                         outputWidth: state.outputWidth,
                         crops: state.crops,
@@ -1612,6 +1623,7 @@
                     layoutMode: state.layoutMode,
                     templateId: state.templateId,
                     templateTouched: state.templateTouched,
+                    gapMode: state.gapMode,
                     aspectRatio: state.aspectRatio,
                     outputWidth: state.outputWidth,
                     crops: state.crops,
@@ -1641,6 +1653,7 @@
                     s.classList.toggle('active', isActive);
                 });
                 syncLayoutModeUI();
+                syncGapModeUI();
                 renderTemplateGrid();
                 syncAspectSelect();
                 outWidthInput.value = state.outputWidth;
@@ -1658,6 +1671,7 @@
                 state.layoutMode = snap.layoutMode ?? state.layoutMode;
                 state.templateId = snap.templateId ?? state.templateId;
                 state.templateTouched = snap.templateTouched ?? state.templateTouched;
+                state.gapMode = snap.gapMode ?? 'frame';
                 state.aspectRatio = snap.aspectRatio ?? state.aspectRatio;
                 state.outputWidth = snap.outputWidth ?? state.outputWidth;
                 state.crops = snap.crops ?? state.crops;
@@ -1805,12 +1819,28 @@
             // ---------- Layout mode (Auto-Stitch / Template) ----------
             const autoModeSection = $('#autoModeSection');
             const templateModeSection = $('#templateModeSection');
+            const gapModeBlock = $('#gapModeBlock');
 
             function syncLayoutModeUI() {
                 document.querySelectorAll('#layoutModeSeg button').forEach(b => b.classList.toggle('active', b.dataset.mode === state.layoutMode));
                 autoModeSection.style.display = state.layoutMode === 'auto' ? '' : 'none';
                 templateModeSection.style.display = state.layoutMode === 'template' ? '' : 'none';
+                gapModeBlock.style.display = state.layoutMode === 'template' ? '' : 'none';
             }
+
+            // Template gap: 'frame' = inset on every side (original), 'between' = only between panels.
+            // To add another way of applying the gap later, add an <option> and a branch in
+            // computeTemplateLayout — the setting is stored as a word, not true/false.
+            const gapModeSelect = $('#gapModeSelect');
+            function syncGapModeUI() {
+                gapModeSelect.value = state.gapMode;
+            }
+            gapModeSelect.addEventListener('change', () => {
+                if (gapModeSelect.value === state.gapMode) return;
+                pushUndo();
+                state.gapMode = gapModeSelect.value;
+                renderAll();
+            });
 
             document.querySelectorAll('#layoutModeSeg button').forEach(btn => {
                 btn.addEventListener('click', () => {
@@ -2159,7 +2189,18 @@
                 const H = Math.round(W * (state.aspectRatio.h / state.aspectRatio.w));
                 const contentW = W - pad * 2;
                 const contentH = H - pad * 2;
-                const halfGap = Math.round(gap / 2);
+                // Two ways to apply the gap (state.gapMode):
+                //  'frame'   — original behaviour: every panel is pulled in on all four
+                //              sides, so the frame's outer edge gets a margin too.
+                //  'between' — gap only on edges shared with a neighbouring panel; the
+                //              outer edge stays flush (Padding is the outer margin).
+                // Either way the two panels either side of a seam take half each — ceil on
+                // one side, floor on the other — so a seam is exactly `gap` wide even when
+                // gap is odd.
+                const seamsOnly = state.gapMode === 'between';
+                const gapNear = Math.ceil(gap / 2);
+                const gapFar = Math.floor(gap / 2);
+                const EDGE = 1e-6; // template boxes are fractions like 1/3, so compare with a tolerance
 
                 const items = [];
                 const empty = [];
@@ -2169,10 +2210,14 @@
                     const rawXEnd = Math.round(pad + (b.x + b.w) * contentW);
                     const rawYStart = Math.round(pad + b.y * contentH);
                     const rawYEnd = Math.round(pad + (b.y + b.h) * contentH);
-                    const x = rawXStart + halfGap;
-                    const y = rawYStart + halfGap;
-                    const w = (rawXEnd - rawXStart) - gap;
-                    const h = (rawYEnd - rawYStart) - gap;
+                    const insetLeft = (!seamsOnly || b.x > EDGE) ? gapNear : 0;
+                    const insetRight = (!seamsOnly || b.x + b.w < 1 - EDGE) ? gapFar : 0;
+                    const insetTop = (!seamsOnly || b.y > EDGE) ? gapNear : 0;
+                    const insetBottom = (!seamsOnly || b.y + b.h < 1 - EDGE) ? gapFar : 0;
+                    const x = rawXStart + insetLeft;
+                    const y = rawYStart + insetTop;
+                    const w = Math.max(1, (rawXEnd - rawXStart) - insetLeft - insetRight);
+                    const h = Math.max(1, (rawYEnd - rawYStart) - insetTop - insetBottom);
 
                     const im = getBoxImage(i);
 
@@ -2891,6 +2936,7 @@
                 state.layoutMode = saved.layoutMode ?? state.layoutMode;
                 state.templateId = saved.templateId ?? state.templateId;
                 state.templateTouched = saved.templateTouched ?? state.templateTouched;
+                state.gapMode = saved.gapMode ?? 'frame'; // sessions saved before this option existed keep the original look
                 state.aspectRatio = saved.aspectRatio ?? state.aspectRatio;
                 state.outputWidth = saved.outputWidth ?? state.outputWidth;
                 state.crops = saved.crops ?? state.crops;
