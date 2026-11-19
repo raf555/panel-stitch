@@ -11,6 +11,6 @@ RUN npx --yes html-minifier-terser@7.2.0 index.html \
 	--use-short-doctype \
 	--output index.min.html
 
-FROM nginx:alpine
+FROM nginx:1.31.9-alpine
 COPY --from=html-minifier /app/index.min.html /usr/share/nginx/html/index.html
 EXPOSE 80
