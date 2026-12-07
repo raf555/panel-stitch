@@ -695,6 +695,45 @@
             color: var(--text);
         }
 
+        .topbar-left {
+            display: flex;
+            align-items: center;
+            gap: 12px;
+            min-width: 0;
+        }
+
+        .save-status {
+            display: flex;
+            align-items: center;
+            gap: 5px;
+            font-size: 12px;
+            color: var(--text-dim);
+            white-space: nowrap;
+            flex-shrink: 0;
+        }
+
+        .save-status[hidden] {
+            display: none;
+        }
+
+        .save-status svg {
+            width: 13px;
+            height: 13px;
+            flex-shrink: 0;
+        }
+
+        .save-status.saved svg {
+            color: var(--good);
+        }
+
+        .save-status.saving svg {
+            animation: toast-spin .8s linear infinite;
+        }
+
+        .save-status.error {
+            color: var(--accent);
+        }
+
         .topbar .actions {
             display: flex;
             gap: 8px;
@@ -1096,6 +1135,11 @@
                 font-size: 11px;
             }
 
+            /* Icon only on phones; the title still explains it on long-press. */
+            .save-status span {
+                display: none;
+            }
+
             .icon-btn span {
                 display: none;
             }
@@ -1118,7 +1162,14 @@
         <!-- MAIN (preview) -->
         <div class="main">
             <div class="topbar">
-                <div class="info" id="dimsInfo"><b>0</b> images</div>
+                <div class="topbar-left">
+                    <div class="info" id="dimsInfo"><b>0</b> images</div>
+                    <div class="save-status" id="saveStatus" hidden>
+                        <svg id="saveStatusIcon" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+                            stroke-width="2" stroke-linecap="round" stroke-linejoin="round"></svg>
+                        <span id="saveStatusText"></span>
+                    </div>
+                </div>
                 <div class="actions">
                     <button class="icon-btn btn-secondary" id="undoBtn" disabled title="Undo (Ctrl/Cmd+Z)">
                         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"
@@ -1516,8 +1567,10 @@
                     tx.objectStore(STORE_NAME).put(snapshotObj, AUTOSAVE_KEY);
                     tx.oncomplete = () => resolve();
                     tx.onerror = () => reject(tx.error);
-                })).catch(err => {
+                    tx.onabort = () => reject(tx.error); // a full disk (QuotaExceededError) aborts instead of erroring
+                })).then(() => true).catch(err => {
                     console.warn('Autosave failed:', err);
+                    return false;
                 });
             }
 
@@ -1544,11 +1597,39 @@
                 });
             }
 
+            // Top-bar autosave status. "Saved" appears only once IndexedDB confirms
+            // the write, so it never claims work is safe while a save is still pending.
+            const saveStatusEl = document.getElementById('saveStatus');
+            const saveStatusIcon = document.getElementById('saveStatusIcon');
+            const saveStatusText = document.getElementById('saveStatusText');
+            const SAVE_STATUS_TEXT = {
+                saving: ['Saving…', 'Saving your changes in this browser'],
+                saved: ['Saved', 'Saved in this browser. You can restore it on your next visit.'],
+                error: ['Not saved', 'Autosave failed. The browser may be out of storage space.'],
+            };
+
+            // kind: 'hidden' | 'saving' | 'saved' | 'error'
+            function setSaveStatus(kind) {
+                saveStatusEl.hidden = kind === 'hidden';
+                if (kind === 'hidden') return;
+                const [text, title] = SAVE_STATUS_TEXT[kind];
+                saveStatusEl.className = 'save-status ' + kind;
+                saveStatusEl.title = title;
+                saveStatusText.textContent = text;
+                saveStatusIcon.innerHTML = kind === 'saving' ? LOADING_ICON : (kind === 'saved' ? CHECK_ICON : CROSS_ICON);
+            }
+
             let autosaveTimer = null;
             let restoreDecisionPending = false;
+            let saveSeq = 0; // only the newest save may update the status
+            let saveFailing = false; // toast once per failure streak, not on every change
             function scheduleAutosave() {
                 if (restoreDecisionPending) return;
                 clearTimeout(autosaveTimer);
+                const seq = ++saveSeq;
+                // An empty session has nothing worth reporting as saved.
+                const hasImages = state.images.length > 0;
+                setSaveStatus(hasImages ? 'saving' : 'hidden');
                 autosaveTimer = setTimeout(() => {
                     saveAutosave({
                         images: state.images,
@@ -1565,6 +1646,16 @@
                         aspectRatio: state.aspectRatio,
                         outputWidth: state.outputWidth,
                         crops: state.crops,
+                    }).then(ok => {
+                        if (seq !== saveSeq) return; // newer changes are already queued
+                        if (!ok) {
+                            setSaveStatus('error');
+                            if (!saveFailing) showToast('Autosave failed! Download your image to keep it', true);
+                            saveFailing = true;
+                            return;
+                        }
+                        saveFailing = false;
+                        setSaveStatus(hasImages ? 'saved' : 'hidden');
                     });
                 }, 800);
             }
@@ -1983,11 +2074,12 @@
                 state.outputWidth = v;
                 outWidthInput.value = v;
                 renderStage();
+                scheduleAutosave(); // renderStage alone doesn't save
             }
             outWidthInput.addEventListener('focus', () => { outWidthInput.dataset.preSnapshot = snapshotState(); });
             outWidthInput.addEventListener('input', function () {
                 const v = parseInt(this.value);
-                if (!isNaN(v) && v > 0) { state.outputWidth = v; renderStage(); }
+                if (!isNaN(v) && v > 0) { state.outputWidth = v; renderStage(); scheduleAutosave(); }
             });
             outWidthInput.addEventListener('change', () => {
                 const v = parseInt(outWidthInput.value);
