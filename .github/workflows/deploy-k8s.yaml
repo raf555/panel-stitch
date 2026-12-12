@@ -24,7 +24,7 @@ jobs:
 
   build:
     needs: prepare
-    uses: raf555/actions/.github/workflows/build-ghcr.yaml@v1
+    uses: raf555/actions/.github/workflows/build-ghcr.yaml@v1.5
     permissions:
       contents: read
       packages: write
