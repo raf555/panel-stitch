@@ -1,7 +1,8 @@
 FROM node:22-alpine AS html-minifier
 WORKDIR /app
+RUN npm install --global html-minifier-terser@7.2.0
 COPY index.html .
-RUN --mount=type=cache,target=/root/.npm npx --yes html-minifier-terser@7.2.0 index.html \
+RUN html-minifier-terser index.html \
 	--collapse-whitespace \
 	--minify-css \
 	--minify-js \
